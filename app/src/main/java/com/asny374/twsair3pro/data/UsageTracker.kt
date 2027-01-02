@@ -132,8 +132,26 @@ object UsageTracker {
         var lastL: Int = -1,
         var lastR: Int = -1,
         var lastBatAt: Long = 0L,
-        var lastChargeBits: Int = 0
+        var lastChargeBits: Int = 0,
+        // 已完成的活动段，旧版历史没有分段数据。
+        val segments: MutableList<Pair<Long, Long>> = mutableListOf()
     ) {
+        fun closeSegment(at: Long) {
+            if (at <= segStart) return
+            segments.add(segStart to at)
+            activeMs += at - segStart
+        }
+
+        fun activeSince(from: Long, now: Long): Long {
+            fun overlap(a: Long, b: Long) = (minOf(b, now) - maxOf(a, from)).coerceAtLeast(0L)
+            val recorded = segments.sumOf { (a, b) -> b - a }
+            val legacy = (activeMs - recorded).coerceAtLeast(0L)
+            val legacyEnd = segments.firstOrNull()?.first ?: if (end == 0L) segStart else end
+            return minOf(legacy, overlap(start, legacyEnd)) +
+                segments.sumOf { (a, b) -> overlap(a, b) } +
+                if (end == 0L) overlap(segStart, now) else 0L
+        }
+
         fun durationMs(now: Long): Long =
             activeMs + if (end == 0L) (now - segStart).coerceAtLeast(0L) else 0L
 
@@ -274,6 +292,7 @@ object UsageTracker {
         for (i in 0..2) append(',').append(s.disAncMsL[i])
         for (i in 0..2) append(',').append(s.disAncMsR[i])
         append(',').append(s.eCaseAt)
+        append(',').append(s.segments.joinToString(";") { (a, b) -> "$a:$b" })
     }
 
     internal fun dec(line: String): Session? = try {
@@ -298,7 +317,12 @@ object UsageTracker {
             reason = if (p.size > 22) p[22] else "",
             disAncMsL = if (p.size >= 29) longArrayOf(p[23].toLong(), p[24].toLong(), p[25].toLong()) else LongArray(3),
             disAncMsR = if (p.size >= 29) longArrayOf(p[26].toLong(), p[27].toLong(), p[28].toLong()) else LongArray(3),
-            eCaseAt = if (p.size >= 30) p[29].trim().toLongOrNull() ?: 0L else 0L
+        eCaseAt = if (p.size >= 30) p[29].trim().toLongOrNull() ?: 0L else 0L,
+        segments = p.getOrNull(30).orEmpty().split(';').mapNotNull { part ->
+            val a = part.substringBefore(':').toLongOrNull() ?: return@mapNotNull null
+            val b = part.substringAfter(':').toLongOrNull() ?: return@mapNotNull null
+            if (b > a) a to b else null
+        }.toMutableList()
         )
     } catch (_: Exception) {
         null
@@ -456,7 +480,8 @@ object UsageTracker {
         val ancMode = p.getInt("usageCurAncMode", -1)
         val ancStart = p.getLong("usageCurAncStart", 0L)
         s.end = maxOf(s.start, seen)
-        s.activeMs += (s.end - maxOf(s.start, segStart)).coerceAtLeast(0L)
+        s.segStart = maxOf(s.start, segStart)
+        s.closeSegment(s.end)
         if (ancMode in 0..2 && ancStart > 0L) {
             s.ancMs[ancMode] += (s.end - maxOf(s.start, ancStart)).coerceAtLeast(0L)
         }
@@ -466,6 +491,8 @@ object UsageTracker {
         saveSessions(c, list, completed = s)
         p.edit().clearCurrentSession().apply()
     }
+
+    internal fun canMerge(end: Long, now: Long) = end > 0L && now - end in 0L..MERGE_GAP_MS
 
     // 关闭记录或切换设备后，旧历史仍可查看，但不允许再次合并或据此推断充电。
     internal fun eligibleBaseline(last: Session?, baselineEnd: Long): Boolean =
@@ -480,7 +507,7 @@ object UsageTracker {
         val list = sessions(c)
         if (eligibleBaseline(list.lastOrNull(), prefs(c).getLong(BASELINE_END, 0L))) {
             val last = list.last()
-            if (last.end > 0L && now - last.end <= MERGE_GAP_MS) {
+            if (canMerge(last.end, now)) {
                 list.removeAt(list.lastIndex)
                 saveSessions(c, list)
                 last.end = 0L
@@ -493,7 +520,8 @@ object UsageTracker {
                 saveCur(c, force = true)
                 return
             }
-            inferCharge(prefs(c).edit(), last)
+            if (now >= last.end) inferCharge(prefs(c).edit(), last)
+            else prefs(c).edit().resetBaselines().apply()
         }
         cur = Session(start = now, segStart = now, ancSegStart = now)
         saveCur(c, force = true)
@@ -574,10 +602,35 @@ object UsageTracker {
         s.lastL = l
         s.lastR = r
         s.lastBatAt = now
-        s.lastChargeBits = chargeBits
+        s.lastChargeBits = observedBits(s.lastChargeBits, chargeBits, caseLive)
         // 正常电量帧严格节流落盘（>=30s 一次），不在每帧写 SharedPreferences
         saveCur(c, force = false)
         maybeLowRemind(c, l, r, chargeBits, noiseMode, now)
+    }
+
+    internal fun observedBits(previous: Int, bits: Int, caseLive: Boolean): Int =
+        if (caseLive) bits else (bits and 3) or (previous and 4)
+
+    internal fun settleEars(p: SharedPreferences, l: Int, r: Int, now: Long): List<Charge> {
+        val from = p.getLong("usagePendingChargeFrom", 0L)
+        if (from <= 0L) return emptyList()
+        val ed = p.edit()
+        val result = mutableListOf<Charge>()
+        fun settle(key: String, label: String, level: Int): Boolean {
+            val old = p.getInt(key, -1)
+            if (old !in 0..100) return true
+            if (level !in 0..100) return false
+            ed.remove(key)
+            if (now >= from && level - old >= 3) {
+                result.add(Charge(from, now, old, level, label, inferred = true))
+            }
+            return true
+        }
+        val leftDone = settle("usagePendingChargeL", "左耳（盒内）", l)
+        val rightDone = settle("usagePendingChargeR", "右耳（盒内）", r)
+        if (leftDone && rightDone) ed.remove("usagePendingChargeFrom")
+        ed.apply()
+        return result
     }
 
     private fun settlePendingCharge(
@@ -589,51 +642,24 @@ object UsageTracker {
         now: Long
     ) {
         val p = prefs(c)
-        val fromEar = p.getLong("usagePendingChargeFrom", 0L)
+        settleEars(p, l, r, now).forEach { addCharge(c, it) }
         val fromCase = p.getLong("usagePendingCaseFrom", 0L)
-        val clearEar = fromEar > 0L && (l >= 0 || r >= 0)
-        val clearCase = fromCase > 0L && caseLive && caseBat >= 0
-        if (!clearEar && !clearCase) return
-
+        if (fromCase <= 0L || !caseLive || caseBat !in 0..100) return
         val ed = p.edit()
-        if (clearEar) {
-            val pL = p.getInt("usagePendingChargeL", -1)
-            val pR = p.getInt("usagePendingChargeR", -1)
-            ed.remove("usagePendingChargeFrom")
-            val gainL = if (l >= 0 && pL >= 0) l - pL else 0
-            val gainR = if (r >= 0 && pR >= 0) r - pR else 0
-            if (gainL >= 3 || gainR >= 3) {
-                val minFrom = minOf(if (pL < 0) 101 else pL, if (pR < 0) 101 else pR)
-                val minTo = minOf(if (l < 0) 101 else l, if (r < 0) 101 else r)
-                addCharge(
-                    c,
-                    Charge(
-                        start = fromEar,
-                        end = now,
-                        from = if (minFrom > 100) -1 else minFrom,
-                        to = if (minTo > 100) -1 else minTo,
-                        what = "耳机（盒内）",
-                        inferred = true
-                    )
+        val pCase = p.getInt("usagePendingChargeCase", -1)
+        ed.remove("usagePendingCaseFrom").remove("usagePendingChargeCase")
+        if (pCase >= 0 && caseBat - pCase >= 5) {
+            addCharge(
+                c,
+                Charge(
+                    start = fromCase,
+                    end = now,
+                    from = pCase,
+                    to = caseBat,
+                    what = "充电盒",
+                    inferred = true
                 )
-            }
-        }
-        if (clearCase) {
-            val pCase = p.getInt("usagePendingChargeCase", -1)
-            ed.remove("usagePendingCaseFrom").remove("usagePendingChargeCase")
-            if (pCase >= 0 && caseBat - pCase >= 5) {
-                addCharge(
-                    c,
-                    Charge(
-                        start = fromCase,
-                        end = now,
-                        from = pCase,
-                        to = caseBat,
-                        what = "充电盒",
-                        inferred = true
-                    )
-                )
-            }
+            )
         }
         ed.apply()
     }
@@ -672,7 +698,7 @@ object UsageTracker {
         flushCaseSamples(c, now)
         val s = cur ?: return
         closeAncSeg(now)
-        s.activeMs += (now - s.segStart).coerceAtLeast(0L)
+        s.closeSegment(now)
         s.end = now
         s.reason = reason.orEmpty()
         val keep = enabled(c) && (s.activeMs >= 60 * 1000L || s.dropL + s.dropR > 0)
@@ -805,10 +831,9 @@ object UsageTracker {
             for (k in 0..2) ancMs[k] += x.totalAncMs(k, now)
             totalMs += dur
             if (dur > longestMs) longestMs = dur
-            val end = if (x.end == 0L) now else x.end
-            val overlap = minOf(end, now) - maxOf(x.start, weekFrom)
+            val overlap = x.activeSince(weekFrom, now)
             if (overlap > 0L) {
-                weekMs += minOf(overlap, dur)
+                weekMs += overlap
                 weekCount++
             }
         }
