@@ -125,7 +125,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var feedbackJob: Job? = null
 
     private var lastFindClickAt = 0L
-    private var findStartedAt = 0L
+    private var findDeadline: FindDeadline? = null
     private var findAutoStopJob: Job? = null
     private var pendingDisconnectJob: Job? = null
 
@@ -166,20 +166,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun onGaiaStateChanged(st: GaiaState) {
         if (!st.usable) {
             if (opRegistry.keys().isNotEmpty()) failAllPending()
-            if (_uiState.value.findTarget != -1) clearFindState()
+            findAutoStopJob?.cancel()
+            _uiState.update { it.copy(findTarget = -1) }
         }
 
         if (st.usable && !prevConnected) {
             showFeedback("已连接", toastToo = userConnectPending)
             userConnectPending = false
             lazyLoad(_uiState.value.tab)
-            val ft = _uiState.value.findTarget
-            if ((ft == 2 || ft == 4) && findStartedAt > 0L &&
-                System.currentTimeMillis() - findStartedAt >= 30_000L
-            ) {
-                lastFindClickAt = 0L
-                setFind(0)
-            }
+            resumeFindTimer()
         } else if (!st.connected && userConnectPending && prevConnected) {
             userConnectPending = false
         } else if (!st.connected && !st.connecting && !st.reconnecting &&
@@ -311,19 +306,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastResumeLazyAt = now
                 lazyLoad(_uiState.value.tab)
             }
-            val ft = _uiState.value.findTarget
-            if ((ft == 2 || ft == 4) && findStartedAt > 0L) {
-                val remain = (30_000L - (System.currentTimeMillis() - findStartedAt)).coerceAtLeast(0L)
-                findAutoStopJob?.cancel()
-                findAutoStopJob = viewModelScope.launch {
-                    delay(remain)
-                    val curFt = _uiState.value.findTarget
-                    if ((curFt == 2 || curFt == 4) && gaia.st.connected) {
-                        lastFindClickAt = 0L
-                        setFind(0)
-                    }
-                }
-            }
+            resumeFindTimer()
         }
     }
 
@@ -652,24 +635,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             checker = if (start) ({ gaia.st.findState == code }) else null,
             findStop = stop,
             rollback = {
-                clearFindState()
+                if (gaia.usable()) clearFindState()
                 if (gaia.usable()) gaia.sendForce(544)
             },
             ackFailureOnly = true,
             onSuccess = {
                 if (start) {
-                    _uiState.update { it.copy(findTarget = code) }
-                    findAutoStopJob?.cancel()
-                    findStartedAt = System.currentTimeMillis()
-                    findAutoStopJob = viewModelScope.launch {
-                        delay(30_000L)
-                        val curFt = _uiState.value.findTarget
-                        if ((curFt == 2 || curFt == 4) && gaia.usable()) {
-                            gaia.log("查找响铃30秒到，自动发停止")
-                            lastFindClickAt = 0L
-                            setFind(0)
-                        }
-                    }
+                    findDeadline = FindDeadline(gaia.st.deviceMac, code, SystemClock.elapsedRealtime() + 30_000L)
+                    resumeFindTimer()
                 } else {
                     clearFindState()
                 }
@@ -704,10 +677,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         } ?: Result.failure(IllegalStateException("停铃指令写出超时"))
 
+    private fun resumeFindTimer() {
+        val timer = findDeadline ?: return
+        if (!gaia.usable() || opRegistry.contains("find")) return
+        val remaining = timer.remaining(gaia.st.deviceMac, SystemClock.elapsedRealtime())
+            ?: return clearFindState()
+        _uiState.update { it.copy(findTarget = timer.target) }
+        findAutoStopJob?.cancel()
+        findAutoStopJob = viewModelScope.launch {
+            delay(remaining)
+            if (findDeadline === timer && gaia.usable() &&
+                timer.remaining(gaia.st.deviceMac, SystemClock.elapsedRealtime()) == 0L) {
+                lastFindClickAt = 0L
+                setFind(0)
+            }
+        }
+    }
+
     private fun clearFindState() {
         findAutoStopJob?.cancel()
         findAutoStopJob = null
-        findStartedAt = 0L
+        findDeadline = null
         _uiState.update { it.copy(findTarget = -1) }
     }
 

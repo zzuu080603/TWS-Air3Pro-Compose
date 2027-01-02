@@ -10,6 +10,56 @@ import org.junit.Test
 
 class UsageTrackerTest {
 
+    @Test fun findTimerStaysBoundToOriginalDeviceAndDeadline() {
+        val timer = com.asny374.twsair3pro.ui.FindDeadline("AA", 2, 31000L)
+        assertEquals(10000L, timer.remaining("aa", 21000L))
+        assertEquals(0L, timer.remaining("AA", 41000L))
+        assertEquals(null, timer.remaining("BB", 41000L))
+    }
+
+    @Test fun earBaselinesAreConsumedIndependently() {
+        val p = preferences(mutableMapOf("usagePendingChargeFrom" to 10L,
+            "usagePendingChargeL" to 20, "usagePendingChargeR" to 40))
+        val left = UsageTracker.settleEars(p, 80, -1, 20L).single()
+        assertEquals(20, left.from)
+        assertEquals(80, left.to)
+        val right = UsageTracker.settleEars(p, 90, 55, 30L).single()
+        assertEquals(40, right.from)
+        assertEquals(55, right.to)
+        assertEquals(0L, p.getLong("usagePendingChargeFrom", 0L))
+    }
+
+    @Test fun fallingRightEarCannotMaskLeftCharge() {
+        val p = preferences(mutableMapOf("usagePendingChargeFrom" to 10L,
+            "usagePendingChargeL" to 20, "usagePendingChargeR" to 40))
+        val charge = UsageTracker.settleEars(p, 80, 15, 20L).single()
+        assertEquals(60, charge.to - charge.from)
+    }
+
+    @Test fun caseRetainsLastLiveFlag() {
+        val offline = UsageTracker.observedBits(5, 2, false)
+        assertEquals(6, offline)
+        assertEquals(2, UsageTracker.observedBits(offline, 2, true))
+    }
+
+    @Test fun mergeRejectsClockRollback() {
+        assertFalse(UsageTracker.canMerge(100L, 99L))
+        assertTrue(UsageTracker.canMerge(100L, 180100L))
+        assertFalse(UsageTracker.canMerge(100L, 180101L))
+    }
+
+    @Test fun weeklyWindowExcludesGapsAfterReload() {
+        val s = UsageTracker.Session(start = 10L, segStart = 10L)
+        s.closeSegment(100L)
+        s.segStart = 150L
+        assertEquals(10L, s.activeSince(120L, 160L))
+        s.closeSegment(160L)
+        s.end = 160L
+        val restored = requireNotNull(UsageTracker.dec(UsageTracker.enc(s)))
+        assertEquals(20L, restored.activeSince(90L, 200L))
+        assertEquals(100L, restored.activeSince(0L, 200L))
+    }
+
     // JVM 测试只模拟迁移和充电推断用到的接口，apply 时才提交这批编辑。
     private fun preferences(values: MutableMap<String, Any>): SharedPreferences {
         val edits = mutableMapOf<String, Any?>()

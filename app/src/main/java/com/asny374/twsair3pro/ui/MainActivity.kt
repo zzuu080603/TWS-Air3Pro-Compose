@@ -62,6 +62,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.collectLatest
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaState
 import com.asny374.twsair3pro.data.PrivacyMask
@@ -340,7 +341,7 @@ private fun TwsMainScaffold(
     var snackbarIsError by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        vm.snackbar.collect { msg ->
+        vm.snackbar.collectLatest { msg ->
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarIsError = msg.isError
             snackbarHostState.showSnackbar(

@@ -249,9 +249,9 @@ class TwsWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             v.setOnClickPendingIntent(R.id.widget_root, open)
-            v.setOnClickPendingIntent(R.id.widget_anc_on, ancIntent(ctx, 0))
-            v.setOnClickPendingIntent(R.id.widget_anc_off, ancIntent(ctx, 1))
-            v.setOnClickPendingIntent(R.id.widget_anc_trans, ancIntent(ctx, 2))
+            v.setOnClickPendingIntent(R.id.widget_anc_on, if (connected) ancIntent(ctx, 0) else open)
+            v.setOnClickPendingIntent(R.id.widget_anc_off, if (connected) ancIntent(ctx, 1) else open)
+            v.setOnClickPendingIntent(R.id.widget_anc_trans, if (connected) ancIntent(ctx, 2) else open)
             return v
         }
 
@@ -304,9 +304,7 @@ class TwsWidget : AppWidgetProvider() {
             // 条目 6：统一走读回确认流程，不乐观伪造当前模式，失败明确展示「切换失败」
             g.requestWidgetAncSwitch(mode)
         } else {
-            ctx.startActivity(
-                Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+            refreshNow(ctx)
         }
     }
 }
